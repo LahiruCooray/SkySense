@@ -64,14 +64,25 @@ class FlightLogProcessor:
         """
         print(f"Processing flight log: {log_path}")
         
-        # Load ULog file
-        try:
-            ulog = self.data_processor.load_ulog(log_path)
-        except Exception as e:
-            raise ValueError(f"Failed to load log file: {e}")
-            
-        # Extract required datasets
-        datasets = self._extract_datasets(ulog)
+        # Support both .ulg files and CSV datasets (directory or single CSV)
+        path_obj = Path(log_path)
+        datasets = {}
+
+        if path_obj.is_dir() or path_obj.suffix.lower() == '.csv':
+            # Load CSV datasets from directory or single CSV
+            try:
+                datasets = self.data_processor.load_csv_datasets(log_path)
+            except Exception as e:
+                raise ValueError(f"Failed to load CSV datasets: {e}")
+        else:
+            # Load ULog file
+            try:
+                ulog = self.data_processor.load_ulog(log_path)
+            except Exception as e:
+                raise ValueError(f"Failed to load log file: {e}")
+
+            # Extract required datasets
+            datasets = self._extract_datasets(ulog)
         
         # Generate insights
         insights = []

@@ -2,6 +2,7 @@
 EKF innovation spike detector
 Detects estimator inconsistency from sensor glitches, GPS drops, mag disturbances
 """
+
 import numpy as np
 import pandas as pd
 from typing import List, Dict, Optional
@@ -9,7 +10,6 @@ from typing import List, Dict, Optional
 from .base_detector import BaseDetector
 from ..core.models import EKFSpikeInsight, FlightPhase, InsightConfig
 from ..core.data_processor import DataProcessor
-
 
 class EKFSpikeDetector(BaseDetector):
     """Detects EKF innovation test ratio spikes"""
@@ -86,31 +86,37 @@ class EKFSpikeDetector(BaseDetector):
         threshold = self.config.ekf_spike_threshold
         min_duration = self.config.ekf_spike_persistence_sec
         
+        # Compute per-channel bursts first to allow accurate attribution
+        ratio_columns = [col for col in innovation_df.columns if col.startswith('ratio_')]
+        channel_bursts: Dict[str, List] = {}
+        for col in ratio_columns:
+            col_cond = innovation_df[col] > threshold
+            channel_bursts[col] = self.data_processor.detect_bursts(col_cond, min_duration, timestamps=innovation_df['timestamp'])
+
         # Condition: max test ratio exceeds threshold
         spike_condition = innovation_df['max_test_ratio'] > threshold
-        
-        # Detect continuous periods
-        spike_periods = self.data_processor.detect_bursts(spike_condition, min_duration)
-        
-        # Extract metrics for each event
+
+        # Detect continuous periods (use innovation_df timestamps)
+        spike_periods = self.data_processor.detect_bursts(spike_condition, min_duration, timestamps=innovation_df['timestamp'])
+
+        # Extract metrics for each event and attribute channels using channel_bursts
         events = []
         for start_time, end_time in spike_periods:
-            mask = ((innovation_df['timestamp'] >= start_time) & 
+            mask = ((innovation_df['timestamp'] >= start_time) &
                    (innovation_df['timestamp'] <= end_time))
             period_data = innovation_df[mask]
-            
+
             if len(period_data) == 0:
                 continue
-            
-            # Find which channels were elevated
+
+            # Determine which channels had overlapping bursts
             elevated_channels = []
-            ratio_columns = [col for col in period_data.columns if col.startswith('ratio_')]
-            
-            for col in ratio_columns:
-                channel_name = col.replace('ratio_', '')
-                if period_data[col].max() > threshold:
-                    elevated_channels.append(channel_name)
-            
+            for col, bursts in channel_bursts.items():
+                for b_start, b_end in bursts:
+                    if not (b_end < start_time or b_start > end_time):
+                        elevated_channels.append(col.replace('ratio_', ''))
+                        break
+
             event = {
                 't_start': start_time,
                 't_end': end_time,
@@ -119,7 +125,7 @@ class EKFSpikeDetector(BaseDetector):
                 'mean_test_ratio': period_data['max_test_ratio'].mean(),
                 'elevated_channels': elevated_channels
             }
-            
+
             events.append(event)
         
         # Merge nearby events

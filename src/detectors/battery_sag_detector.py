@@ -125,8 +125,8 @@ class BatterySagDetector(BaseDetector):
         sag_condition = ((battery_data['thrust_pct'] > thrust_threshold) & 
                         (battery_data['voltage_delta'] < voltage_threshold))
         
-        # Detect continuous periods
-        sag_periods = self.data_processor.detect_bursts(sag_condition, min_duration)
+        # Detect continuous periods — pass explicit timestamps so returned bursts are absolute seconds
+        sag_periods = self.data_processor.detect_bursts(sag_condition, min_duration, timestamps=battery_data['timestamp'])
         
         # Extract metrics for each event
         events = []
@@ -189,31 +189,30 @@ class BatterySagDetector(BaseDetector):
     
     def _detect_low_voltage(self, battery_df: pd.DataFrame) -> List[Dict]:
         """Detect critically low absolute voltage (emergency conditions)"""
-        
         if 'voltage_v' not in battery_df.columns:
             return []
-        
-        events = []
-        
+
+        events: List[Dict] = []
+
         # Detect different severity levels of low voltage
-        # Assuming 4S LiPo: nominal 14.8V, low 13.2V (3.3V/cell), critical 12.4V (3.1V/cell)
+        # Assuming 4S LiPo: nominal 14.8V, warn ~14.0V, critical ~13.0V
         critical_threshold = 13.0  # Critical low voltage
         warn_threshold = 14.0      # Warning low voltage
-        
+
         battery_data = battery_df[['timestamp', 'voltage_v']].copy()
-        
+
         # Critical voltage periods
         critical_mask = battery_data['voltage_v'] < critical_threshold
-        critical_periods = self.data_processor.detect_bursts(critical_mask, min_duration=0.5)
-        
+        critical_periods = self.data_processor.detect_bursts(critical_mask, 0.5, timestamps=battery_data['timestamp'])
+
         for start_time, end_time in critical_periods:
-            mask = ((battery_data['timestamp'] >= start_time) & 
-                   (battery_data['timestamp'] <= end_time))
+            mask = ((battery_data['timestamp'] >= start_time) &
+                    (battery_data['timestamp'] <= end_time))
             period_data = battery_data[mask]
-            
+
             if len(period_data) == 0:
                 continue
-            
+
             event = {
                 't_start': start_time,
                 't_end': end_time,
@@ -224,19 +223,19 @@ class BatterySagDetector(BaseDetector):
                 'type': 'low_voltage'
             }
             events.append(event)
-        
+
         # Warning voltage periods (only if not already critical)
         warn_mask = (battery_data['voltage_v'] < warn_threshold) & (battery_data['voltage_v'] >= critical_threshold)
-        warn_periods = self.data_processor.detect_bursts(warn_mask, min_duration=1.0)
-        
+        warn_periods = self.data_processor.detect_bursts(warn_mask, 1.0, timestamps=battery_data['timestamp'])
+
         for start_time, end_time in warn_periods:
-            mask = ((battery_data['timestamp'] >= start_time) & 
-                   (battery_data['timestamp'] <= end_time))
+            mask = ((battery_data['timestamp'] >= start_time) &
+                    (battery_data['timestamp'] <= end_time))
             period_data = battery_data[mask]
-            
+
             if len(period_data) == 0:
                 continue
-            
+
             event = {
                 't_start': start_time,
                 't_end': end_time,
@@ -247,37 +246,36 @@ class BatterySagDetector(BaseDetector):
                 'type': 'low_voltage'
             }
             events.append(event)
-        
+
         return events
     
     def _detect_voltage_instability(self, battery_df: pd.DataFrame) -> List[Dict]:
         """Detect rapid voltage fluctuations (connection issues, damaged cells)"""
-        
         if 'voltage_v' not in battery_df.columns or len(battery_df) < 10:
             return []
-        
+
         battery_data = battery_df[['timestamp', 'voltage_v']].copy()
-        
+
         # Compute voltage change rate (dV/dt)
         battery_data['voltage_diff'] = battery_data['voltage_v'].diff().abs()
-        battery_data['timestamp_diff'] = battery_data['timestamp'].diff()
-        battery_data['voltage_rate'] = battery_data['voltage_diff'] / battery_data['timestamp_diff'].replace(0, np.nan)
-        
+        battery_data['timestamp_diff'] = battery_data['timestamp'].diff().replace(0, np.nan)
+        battery_data['voltage_rate'] = battery_data['voltage_diff'] / battery_data['timestamp_diff']
+
         # Flag rapid changes (>2V/s is abnormal for battery voltage)
         instability_threshold = 2.0  # V/s
         unstable_mask = battery_data['voltage_rate'] > instability_threshold
-        
-        unstable_periods = self.data_processor.detect_bursts(unstable_mask, min_duration=0.5)
-        
-        events = []
+
+        unstable_periods = self.data_processor.detect_bursts(unstable_mask, 0.5, timestamps=battery_data['timestamp'])
+
+        events: List[Dict] = []
         for start_time, end_time in unstable_periods:
-            mask = ((battery_data['timestamp'] >= start_time) & 
-                   (battery_data['timestamp'] <= end_time))
+            mask = ((battery_data['timestamp'] >= start_time) &
+                    (battery_data['timestamp'] <= end_time))
             period_data = battery_data[mask]
-            
+
             if len(period_data) == 0:
                 continue
-            
+
             event = {
                 't_start': start_time,
                 't_end': end_time,
@@ -287,7 +285,7 @@ class BatterySagDetector(BaseDetector):
                 'type': 'instability'
             }
             events.append(event)
-        
+
         return events
     
     def _low_voltage_to_insights(self, events: List[Dict],

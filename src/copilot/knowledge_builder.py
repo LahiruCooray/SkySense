@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Dict, Any, List
 import time
 import requests
-from bs4 import BeautifulSoup
+try:
+    from bs4 import BeautifulSoup
+except Exception:
+    # bs4 is an optional dependency used only for web scraping.
+    # Make import resilient so the module can be imported in test/offline environments.
+    BeautifulSoup = None
 
 
 class KnowledgeBaseBuilder:

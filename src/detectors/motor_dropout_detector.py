@@ -142,8 +142,8 @@ class MotorDropoutDetector(BaseDetector):
             dropout_condition = ((motor_pwm < dropout_threshold) & 
                                 (avg_pwm > avg_pwm_threshold))
             
-            # Detect continuous periods
-            dropout_periods = self.data_processor.detect_bursts(dropout_condition, min_duration)
+            # Detect continuous periods (use motor_data timestamps for accurate intervals)
+            dropout_periods = self.data_processor.detect_bursts(dropout_condition, min_duration, timestamps=motor_data['timestamp'])
             
             for start_time, end_time in dropout_periods:
                 # Gate 2: Corroboration - check for battery sag or ESC issues

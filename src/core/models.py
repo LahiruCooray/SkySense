@@ -138,6 +138,10 @@ class InsightConfig(BaseModel):
     tracking_error_threshold_deg: float = 5.0
     tracking_error_warn_deg: float = 5.0
     tracking_error_critical_deg: float = 8.0
+    # Yaw-specific tracking thresholds 
+
+    tracking_error_yaw_threshold_deg: float = 10.0
+    tracking_error_yaw_persistence_sec: float = 3.0
     
     # Rate saturation thresholds
     rate_sat_window_sec: float = 3.0

@@ -71,6 +71,15 @@ class TrackingErrorDetector(BaseDetector):
             result_df['e_roll'] = errors_df['e_roll']
         if 'e_pitch' in errors_df.columns:
             result_df['e_pitch'] = errors_df['e_pitch']
+        # Include yaw error stats if available
+        if 'e_yaw' in errors_df.columns:
+            # Use absolute yaw error for stats (handle wrapping already in compute_attitude_errors)
+            yaw_stats = self.data_processor.compute_moving_stats(
+                errors_df['e_yaw'].abs(), window_sec, ['rms', 'max']
+            )
+            result_df['e_yaw'] = errors_df['e_yaw']
+            result_df['yaw_rms'] = yaw_stats['rms']
+            result_df['yaw_max'] = yaw_stats['max']
         
         return result_df
     
@@ -83,22 +92,36 @@ class TrackingErrorDetector(BaseDetector):
         # Create condition: RMS error above threshold
         threshold = self.config.tracking_error_threshold_deg
         condition = rms_df['tilt_err_rms'] > threshold
-        
-        # Detect bursts with minimum persistence
-        min_duration = self.config.tracking_error_persistence_sec
-        burst_periods = self.data_processor.detect_bursts(condition, min_duration)
-        
+
+        # Yaw-based condition (if yaw available) — consider both instantaneous and RMS yaw error
+        yaw_condition = None
+        if 'e_yaw' in rms_df.columns:
+            yaw_thresh = self.config.tracking_error_yaw_threshold_deg
+            yaw_condition = (rms_df['yaw_rms'] > yaw_thresh) | (rms_df['e_yaw'].abs() > yaw_thresh)
+
+        # Combine conditions
+        if yaw_condition is not None:
+            combined_condition = condition | yaw_condition
+            min_duration = max(self.config.tracking_error_persistence_sec, self.config.tracking_error_yaw_persistence_sec)
+        else:
+            combined_condition = condition
+            min_duration = self.config.tracking_error_persistence_sec
+
+        burst_periods = self.data_processor.detect_bursts(
+            combined_condition, min_duration, timestamps=rms_df['timestamp']
+        )
+
         # Extract metrics for each burst
-        bursts = []
+        bursts: List[Dict] = []
         for start_time, end_time in burst_periods:
             # Find data in this period
-            mask = ((rms_df['timestamp'] >= start_time) & 
-                   (rms_df['timestamp'] <= end_time))
+            mask = ((rms_df['timestamp'] >= start_time) &
+                    (rms_df['timestamp'] <= end_time))
             period_data = rms_df[mask]
-            
+
             if len(period_data) == 0:
                 continue
-            
+
             # Compute burst metrics
             burst_metrics = {
                 't_start': start_time,
@@ -109,12 +132,17 @@ class TrackingErrorDetector(BaseDetector):
                 'tilt_max': period_data['tilt_err_max'].max(),
                 'raw_max': period_data['tilt_err_raw'].max() if 'tilt_err_raw' in period_data.columns else 0
             }
-            
+            # Add yaw metrics if present
+            if 'yaw_max' in period_data.columns:
+                burst_metrics['yaw_max'] = period_data['yaw_max'].max()
+            if 'yaw_rms' in period_data.columns:
+                burst_metrics['yaw_rms'] = period_data['yaw_rms'].mean()
+
             bursts.append(burst_metrics)
-        
+
         # Merge nearby bursts
         merged_bursts = self._merge_nearby_bursts(bursts)
-        
+
         return merged_bursts
     
     def _merge_nearby_bursts(self, bursts: List[Dict]) -> List[Dict]:
