@@ -149,9 +149,9 @@ class SaturationDetector(BaseDetector):
         condition = ((stats_df['sat_mean'] > mean_threshold) | 
                     (stats_df['sat_max'] > max_threshold))
         
-        # Detect bursts with minimum persistence
+            # Detect bursts with minimum persistence
         min_duration = self.config.rate_sat_persistence_sec
-        burst_periods = self.data_processor.detect_bursts(condition, min_duration)
+        burst_periods = self.data_processor.detect_bursts(condition, min_duration, timestamps=stats_df['timestamp'])
         
         # Extract metrics for each burst
         bursts = []

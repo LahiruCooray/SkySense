@@ -1,3 +1,4 @@
+# src/copilot/rag_engine.py
 """
 RAG Engine for SkySense Copilot using LangChain
 
@@ -11,17 +12,15 @@ Implements retrieval-augmented generation with:
 import os
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Optional
-import pickle
-
-# LangChain imports
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.schema import Document
+from typing import List, Dict, Any
+from langchain_core.documents import Document
+from langchain_core.prompts import PromptTemplate
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.chains import RetrievalQA
 from langchain_groq import ChatGroq
-from langchain.prompts import PromptTemplate
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain.chains import create_retrieval_chain
 
 
 class SkySenseRAG:
@@ -29,57 +28,40 @@ class SkySenseRAG:
     RAG engine for flight log analysis knowledge retrieval.
     Uses local embeddings and FAISS for efficient retrieval.
     """
-    
-    def __init__(self, knowledge_base_path: str = None, api_key: str = None):
-        """
-        Initialize RAG engine.
-        
-        Args:
-            knowledge_base_path: Path to knowledge_base.json
-            api_key: Groq API key (or read from env)
-        """
-        
+
+    def __init__(self, knowledge_base_path: str | None = None, api_key: str | None = None):
         self.knowledge_base_path = knowledge_base_path or (
             Path(__file__).parent / "embeddings" / "knowledge_base.json"
         )
-        
-        self.vector_store_path = (
-            Path(__file__).parent / "embeddings" / "vector_store"
-        )
-        
+        self.vector_store_path = Path(__file__).parent / "embeddings" / "vector_store"
         self.api_key = api_key or os.getenv("GROQ_API_KEY")
         if not self.api_key:
             raise ValueError("Groq API key not found. Set GROQ_API_KEY environment variable.")
-        
-        # Initialize components
+
         self.embeddings = None
         self.vector_store = None
         self.llm = None
         self.qa_chain = None
-        
+
         print("Initializing SkySense RAG engine...")
-    
+
+    # ---------- Knowledge preparation ----------
+
     def _load_knowledge_base(self) -> Dict[str, Any]:
-        """Load knowledge base from JSON"""
-        
         if not os.path.exists(self.knowledge_base_path):
             raise FileNotFoundError(
                 f"Knowledge base not found: {self.knowledge_base_path}\n"
                 "Run knowledge_builder.py first to create it."
             )
-        
-        with open(self.knowledge_base_path, 'r', encoding='utf-8') as f:
+        with open(self.knowledge_base_path, "r", encoding="utf-8") as f:
             knowledge = json.load(f)
-        
         print(f"✓ Loaded knowledge base from {self.knowledge_base_path}")
         return knowledge
-    
+
     def _create_documents(self, knowledge: Dict[str, Any]) -> List[Document]:
-        """Convert knowledge base to LangChain documents with metadata"""
-        
-        documents = []
-        
-        # 1. Detector specifications
+        docs: List[Document] = []
+
+        # 1) Detector specifications
         for detector_name, spec in knowledge.get("detector_specs", {}).items():
             content = f"""
 Detector: {detector_name}
@@ -104,46 +86,32 @@ Related Detectors: {', '.join(spec.get('related_detectors', []))}
 Frequency: {spec.get('frequency', '')}
 Severity Impact: {spec.get('severity_impact', '')}
 """
-            
-            doc = Document(
-                page_content=content,
-                metadata={
-                    "source": "detector_specs",
-                    "detector": detector_name,
-                    "type": "specification"
-                }
+            docs.append(
+                Document(
+                    page_content=content,
+                    metadata={"source": "detector_specs", "detector": detector_name, "type": "specification"},
+                )
             )
-            documents.append(doc)
-        
-        # 2. Terminology
+
+        # 2) Terminology
         for term, definition in knowledge.get("terminology", {}).items():
-            content = f"Term: {term}\n\nDefinition: {definition}"
-            
-            doc = Document(
-                page_content=content,
-                metadata={
-                    "source": "terminology",
-                    "term": term,
-                    "type": "glossary"
-                }
+            docs.append(
+                Document(
+                    page_content=f"Term: {term}\n\nDefinition: {definition}",
+                    metadata={"source": "terminology", "term": term, "type": "glossary"},
+                )
             )
-            documents.append(doc)
-        
-        # 3. Normal ranges
+
+        # 3) Normal ranges
         for metric, range_desc in knowledge.get("normal_ranges", {}).items():
-            content = f"Metric: {metric}\n\nNormal Range: {range_desc}"
-            
-            doc = Document(
-                page_content=content,
-                metadata={
-                    "source": "normal_ranges",
-                    "metric": metric,
-                    "type": "reference"
-                }
+            docs.append(
+                Document(
+                    page_content=f"Metric: {metric}\n\nNormal Range: {range_desc}",
+                    metadata={"source": "normal_ranges", "metric": metric, "type": "reference"},
+                )
             )
-            documents.append(doc)
-        
-        # 4. Failure patterns
+
+        # 4) Failure patterns
         for pattern in knowledge.get("failure_patterns", []):
             content = f"""
 Failure Pattern: {pattern.get('pattern_name', '')}
@@ -157,121 +125,88 @@ Prevention: {pattern.get('prevention', '')}
 
 Criticality: {pattern.get('criticality', '')}
 """
-            
-            doc = Document(
-                page_content=content,
-                metadata={
-                    "source": "failure_patterns",
-                    "pattern": pattern.get('pattern_name', ''),
-                    "type": "pattern",
-                    "criticality": pattern.get('criticality', '')
-                }
+            docs.append(
+                Document(
+                    page_content=content,
+                    metadata={
+                        "source": "failure_patterns",
+                        "pattern": pattern.get("pattern_name", ""),
+                        "type": "pattern",
+                        "criticality": pattern.get("criticality", ""),
+                    },
+                )
             )
-            documents.append(doc)
-        
-        # 5. PX4 docs content (if available)
+
+        # 5) PX4 docs content
         for section, content in knowledge.get("px4_docs_content", {}).items():
-            # Split large docs into chunks
-            doc = Document(
-                page_content=content,
-                metadata={
-                    "source": "px4_docs",
-                    "section": section,
-                    "type": "documentation",
-                    "license": "CC BY 4.0"
-                }
+            docs.append(
+                Document(
+                    page_content=content,
+                    metadata={"source": "px4_docs", "section": section, "type": "documentation", "license": "CC BY 4.0"},
+                )
             )
-            documents.append(doc)
-        
-        print(f"✓ Created {len(documents)} documents from knowledge base")
-        return documents
-    
+
+        print(f"✓ Created {len(docs)} documents from knowledge base")
+        return docs
+
     def _split_documents(self, documents: List[Document]) -> List[Document]:
-        """Split documents into chunks for better retrieval"""
-        
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=200,
-            length_function=len,
-            separators=["\n\n", "\n", ". ", " ", ""]
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000, chunk_overlap=200, length_function=len, separators=["\n\n", "\n", ". ", " ", ""]
         )
-        
-        split_docs = text_splitter.split_documents(documents)
+        split_docs = splitter.split_documents(documents)
         print(f"✓ Split into {len(split_docs)} chunks")
-        
         return split_docs
-    
+
+    # ---------- Vector store & LLM ----------
+
     def _initialize_embeddings(self):
-        """Initialize local embedding model"""
-        
         print("Loading embedding model (this may take a moment)...")
-        
-        # Use lightweight but effective model
         self.embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
-            model_kwargs={'device': 'cpu'},
-            encode_kwargs={'normalize_embeddings': True}
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True},
         )
-        
-        print("✓ Embedding model loaded (all-MiniLM-L6-v2, 80MB)")
-    
+        print("✓ Embedding model loaded (all-MiniLM-L6-v2)")
+
     def build_vector_store(self, force_rebuild: bool = False):
-        """Build or load FAISS vector store"""
-        
-        # Check if vector store already exists
         if self.vector_store_path.exists() and not force_rebuild:
             print(f"Loading existing vector store from {self.vector_store_path}...")
             self._initialize_embeddings()
             self.vector_store = FAISS.load_local(
                 str(self.vector_store_path),
                 self.embeddings,
-                allow_dangerous_deserialization=True
+                allow_dangerous_deserialization=True,
             )
             print("✓ Vector store loaded")
             return
-        
+
         print("Building new vector store...")
-        
-        # Load knowledge base
         knowledge = self._load_knowledge_base()
-        
-        # Create documents
-        documents = self._create_documents(knowledge)
-        
-        # Split into chunks
-        split_docs = self._split_documents(documents)
-        
-        # Initialize embeddings
+        docs = self._create_documents(knowledge)
+        chunks = self._split_documents(docs)
         self._initialize_embeddings()
-        
-        # Create vector store
+
         print("Creating FAISS index...")
-        self.vector_store = FAISS.from_documents(
-            split_docs,
-            self.embeddings
-        )
-        
-        # Save vector store
+        self.vector_store = FAISS.from_documents(chunks, self.embeddings)
+
         self.vector_store_path.parent.mkdir(parents=True, exist_ok=True)
         self.vector_store.save_local(str(self.vector_store_path))
-        
         print(f"✓ Vector store saved to {self.vector_store_path}")
-    
+
     def _initialize_llm(self):
-        """Initialize Groq LLM"""
-        
+        # Most recent langchain_groq uses 'model='; keep temperature low for factuality.
         self.llm = ChatGroq(
             groq_api_key=self.api_key,
-            model_name="llama-3.3-70b-versatile",
-            temperature=0.3,  # Low for factual accuracy
-            max_tokens=1000
+            model="llama-3.3-70b-versatile",
+            temperature=0.3,
+            max_tokens=1000,
         )
-        
         print("✓ Groq LLM initialized (llama-3.3-70b-versatile)")
-    
+
+    # ---------- Chains ----------
+
     def _create_qa_chain(self):
-        """Create RetrievalQA chain with custom prompt"""
-        
+        """Build the retrieval chain (v0.2+ pattern, no RetrievalQA)."""
         prompt_template = """You are SkySense Copilot, an expert drone flight log analyst for PX4 autopilot systems.
 
 Answer concisely using the knowledge base context below. Keep responses under 150 words.
@@ -281,118 +216,70 @@ Answer concisely using the knowledge base context below. Keep responses under 15
 - For troubleshooting: Provide actionable steps
 - If unsure, say "I need more specific flight data to answer that"
 
-Context: {context}
+Context:
+{context}
 
-Question: {question}
+Question: {input}
 
 Answer (concise):"""
+        prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
 
-        PROMPT = PromptTemplate(
-            template=prompt_template,
-            input_variables=["context", "question"]
-        )
-        
-        self.qa_chain = RetrievalQA.from_chain_type(
-            llm=self.llm,
-            chain_type="stuff",
-            retriever=self.vector_store.as_retriever(
-                search_kwargs={"k": 4}  # Retrieve top 4 most relevant chunks
-            ),
-            return_source_documents=True,
-            chain_type_kwargs={"prompt": PROMPT}
-        )
-        
-        print("✓ QA chain created")
-    
+        # Combine-docs chain using our prompt + LLM
+        doc_chain = create_stuff_documents_chain(self.llm, prompt)
+
+        # Retriever from FAISS
+        retriever = self.vector_store.as_retriever(search_kwargs={"k": 4})
+
+        # Full RAG chain
+        self.qa_chain = create_retrieval_chain(retriever, doc_chain)
+        print("✓ Retrieval chain created")
+
+    # ---------- Public API ----------
+
     def initialize(self, force_rebuild: bool = False):
-        """Initialize all components"""
-        
-        # Build/load vector store
         self.build_vector_store(force_rebuild=force_rebuild)
-        
-        # Initialize LLM
         self._initialize_llm()
-        
-        # Create QA chain
         self._create_qa_chain()
-        
         print("\n" + "=" * 60)
         print("SkySense RAG engine ready!")
         print("=" * 60)
-    
+
     def build_knowledge_base(self, force_rebuild: bool = False):
-        """Alias for initialize() - builds knowledge base and vector store"""
         return self.initialize(force_rebuild=force_rebuild)
-    
+
     def query(self, question: str, include_sources: bool = True) -> Dict[str, Any]:
-        """
-        Query the RAG system.
-        
-        Args:
-            question: User's question
-            include_sources: Whether to include source documents in response
-        
-        Returns:
-            Dictionary with answer and optional sources
-        """
-        
         if self.qa_chain is None:
             raise RuntimeError("RAG engine not initialized. Call initialize() first.")
-        
-        # Use invoke() instead of __call__ to avoid deprecation warning
-        result = self.qa_chain.invoke({"query": question})
-        
-        response = {
-            "answer": result["result"],
-            "question": question
-        }
-        
-        if include_sources and "source_documents" in result:
+
+        # create_retrieval_chain expects {"input": "..."}
+        result = self.qa_chain.invoke({"input": question})
+
+        # result keys differ by LC version; prefer 'answer' then 'output_text'
+        answer = (
+            result.get("answer")
+            or result.get("output_text")
+            or result.get("result")
+            or "No answer produced."
+        )
+
+        response: Dict[str, Any] = {"answer": answer, "question": question}
+
+        if include_sources:
+            # Sources may be under 'context' (list[Document]) in the new API
+            src_docs = result.get("context") or result.get("source_documents") or []
             sources = []
-            for doc in result["source_documents"]:
-                sources.append({
-                    "content": doc.page_content[:200] + "...",  # Truncate for display
-                    "metadata": doc.metadata
-                })
-            response["sources"] = sources
-        
+            for doc in src_docs:
+                try:
+                    preview = (doc.page_content or "")[:200] + "..."
+                    sources.append({"content": preview, "metadata": getattr(doc, "metadata", {})})
+                except Exception:
+                    continue
+            if sources:
+                response["sources"] = sources
+
         return response
-    
+
     def get_relevant_context(self, question: str, k: int = 4) -> List[Document]:
-        """
-        Retrieve relevant documents without LLM generation.
-        Useful for debugging or custom processing.
-        """
-        
         if self.vector_store is None:
             raise RuntimeError("Vector store not initialized")
-        
         return self.vector_store.similarity_search(question, k=k)
-
-
-if __name__ == "__main__":
-    # Example usage
-    
-    print("Initializing SkySense RAG...")
-    rag = SkySenseRAG()
-    
-    # Initialize (builds vector store if needed)
-    rag.initialize(force_rebuild=False)
-    
-    # Test queries
-    test_questions = [
-        "What causes battery sag?",
-        "How do I fix vibration issues?",
-        "What is an EKF innovation spike?",
-        "Why is my tracking error high?"
-    ]
-    
-    print("\n" + "=" * 60)
-    print("Testing RAG with sample questions...")
-    print("=" * 60)
-    
-    for question in test_questions:
-        print(f"\nQ: {question}")
-        result = rag.query(question, include_sources=False)
-        print(f"A: {result['answer']}")
-        print("-" * 60)
